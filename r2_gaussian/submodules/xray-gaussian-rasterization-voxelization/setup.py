@@ -12,6 +12,7 @@
 from setuptools import setup
 from torch.utils.cpp_extension import CUDAExtension, BuildExtension
 import os
+import sys
 
 os.path.dirname(os.path.abspath(__file__))
 
@@ -37,7 +38,11 @@ setup(
                     "-I"
                     + os.path.join(
                         os.path.dirname(os.path.abspath(__file__)), "third_party/glm/"
-                    )
+                    ),
+                    "-I"
+                    + os.path.join(
+                        sys.prefix, "include/"
+                    ),
                 ]
             },
         )

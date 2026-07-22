@@ -73,6 +73,7 @@ namespace CudaRasterizer
 			char* image_buffer,
 			const float* dL_dpix,
 			float* dL_dmean2D,
+			float* dL_dmean2D_abs,
 			float* dL_dconic,
 			float* dL_dopacity,
 			float* dL_dmu,

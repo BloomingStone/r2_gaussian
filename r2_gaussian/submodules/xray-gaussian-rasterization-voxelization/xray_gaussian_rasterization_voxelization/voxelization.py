@@ -195,6 +195,7 @@ class _VoxelizeGaussians(torch.autograd.Function):
                 (
                     grad_opacities,
                     grad_means3D,
+                    grad_means3D_norm_abs,
                     grad_cov3Ds_precomp,
                     grad_scales,
                     grad_rotations,
@@ -209,10 +210,15 @@ class _VoxelizeGaussians(torch.autograd.Function):
             (
                 grad_opacities,
                 grad_means3D,
+                grad_means3D_norm_abs,
                 grad_cov3Ds_precomp,
                 grad_scales,
                 grad_rotations,
             ) = _C.voxelize_gaussians_backward(*args)
+
+        # Store absolute voxel-space gradients for AbsGS densification
+        _VoxelizeGaussians._last_abs_grad = grad_means3D_norm_abs
+
         grads = (
             grad_means3D,
             grad_opacities,

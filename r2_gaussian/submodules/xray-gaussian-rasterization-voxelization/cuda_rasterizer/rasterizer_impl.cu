@@ -350,6 +350,7 @@ void CudaRasterizer::Rasterizer::backward(
 	char* img_buffer,
 	const float* dL_dpix,
 	float* dL_dmean2D,
+	float* dL_dmean2D_abs,
 	float* dL_dconic,
 	float* dL_dopacity,
 	float* dL_dmu,
@@ -390,6 +391,7 @@ void CudaRasterizer::Rasterizer::backward(
 		imgState.n_contrib,
 		dL_dpix,
 		(float3*)dL_dmean2D,
+		(float3*)dL_dmean2D_abs,
 		(float4*)dL_dconic,
 		dL_dopacity,
 		dL_dmu), debug)

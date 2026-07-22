@@ -225,6 +225,7 @@ renderCUDA(
 	const uint32_t* __restrict__ n_contrib,
 	const float* __restrict__ dL_dpixels,
 	float3* __restrict__ dL_dmean3D_norm,
+	float3* __restrict__ dL_dmean3D_norm_abs,
 	float* __restrict__ dL_dconic3D,
 	float* __restrict__ dL_dopacity)
 {
@@ -356,9 +357,18 @@ renderCUDA(
 			const float dG_ddely = - conic_d * gdy - conic_b * gdx - conic_e * gdz;
 			const float dG_ddelz = - conic_f * gdz - conic_c * gdx - conic_e * gdy;
 
-			atomicAdd(&dL_dmean3D_norm[global_id].x, dL_dG * dG_ddelx * ddelx_dx); // ddelx_dx is used to compensate ndc2pix
-			atomicAdd(&dL_dmean3D_norm[global_id].y, dL_dG * dG_ddely * ddely_dy); // ddelx_dx is used to compensate ndc2pix
-			atomicAdd(&dL_dmean3D_norm[global_id].z, dL_dG * dG_ddelz * ddelz_dz); // ddelx_dx is used to compensate ndc2pix
+			float grad_x = dL_dG * dG_ddelx * ddelx_dx;
+			float grad_y = dL_dG * dG_ddely * ddely_dy;
+			float grad_z = dL_dG * dG_ddelz * ddelz_dz;
+			atomicAdd(&dL_dmean3D_norm[global_id].x, grad_x);
+			atomicAdd(&dL_dmean3D_norm[global_id].y, grad_y);
+			atomicAdd(&dL_dmean3D_norm[global_id].z, grad_z);
+			// AbsGS: accumulate absolute gradients before summing
+			// to avoid gradient collision (signed gradients from different
+			// voxels may cancel out)
+			atomicAdd(&dL_dmean3D_norm_abs[global_id].x, fabsf(grad_x));
+			atomicAdd(&dL_dmean3D_norm_abs[global_id].y, fabsf(grad_y));
+			atomicAdd(&dL_dmean3D_norm_abs[global_id].z, fabsf(grad_z));
 
 			atomicAdd(&dL_dconic3D[global_id * 6 + 0], - 0.5 * gdx * d.x * dL_dG);  // conic_a
 			atomicAdd(&dL_dconic3D[global_id * 6 + 1], - 1.0 * gdx * d.y * dL_dG);  // conic_b
@@ -430,6 +440,7 @@ void BACKWARD::render(
 	const uint32_t* n_contrib,
 	const float* dL_dpixels,
 	float3* dL_dmean3D_norm,
+	float3* dL_dmean3D_norm_abs,
 	float* dL_dconic3D,
 	float* dL_dopacity
 	)
@@ -444,6 +455,7 @@ void BACKWARD::render(
 		n_contrib,
 		dL_dpixels,
 		dL_dmean3D_norm,
+		dL_dmean3D_norm_abs,
 		dL_dconic3D,
 		dL_dopacity
 		);

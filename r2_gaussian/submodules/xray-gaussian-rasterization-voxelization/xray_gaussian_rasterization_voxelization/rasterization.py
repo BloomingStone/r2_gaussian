@@ -160,6 +160,7 @@ class _RasterizeGaussians(torch.autograd.Function):
             try:
                 (
                     grad_means2D,
+                    grad_means2D_abs,
                     grad_opacities,
                     _,  # grad_mu
                     grad_means3D,
@@ -176,6 +177,7 @@ class _RasterizeGaussians(torch.autograd.Function):
         else:
             (
                 grad_means2D,
+                grad_means2D_abs,
                 grad_opacities,
                 _,
                 grad_means3D,
@@ -183,6 +185,10 @@ class _RasterizeGaussians(torch.autograd.Function):
                 grad_scales,
                 grad_rotations,
             ) = _C.rasterize_gaussians_backward(*args)
+
+        # Store absolute 2D view-space gradients for AbsGS densification
+        _RasterizeGaussians._last_means2D_abs_grad = grad_means2D_abs
+
         grads = (
             grad_means3D,
             grad_means2D,
