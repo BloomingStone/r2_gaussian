@@ -1,0 +1,77 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+namespaces = true
+include = ["r2_gaussian*"]
+exclude = ["r2_gaussian.submodules*"]
+
+
+[project]
+name = "R2Gaussian-pixi-env"
+version = "0.1.0"
+requires-python = ">=3.10"
+
+[project.scripts]
+
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+platforms = [{ platform = "linux-64", cuda = "12" }]
+
+[tool.pixi.activation.env]
+
+[tool.pixi.tasks]
+
+[tool.pixi.dependencies]
+python = "3.12.*"
+cuda-version = "12.4.*"
+pytorch-gpu = "*"
+torchvision = "*"
+open3d = ">=0.18.0,<0.19"
+setuptools = "<82"
+rich = ">=14.0.0,<15"
+safetensors = ">=0.8.0,<0.9"
+
+[tool.pixi.pypi-options]
+no-build-isolation = [
+    "diff_gaussian_rasterization",
+    "xray-gaussian-rasterization-voxelization",
+    "simple-knn",
+    "tigre",
+]
+
+[tool.pixi.pypi-dependencies]
+matplotlib = ">=3.7.5"
+numpy = ">=1.24.4"
+opencv_python = ">=4.10.0.84"
+opencv_python_headless = ">=4.11.0.86"
+plyfile = ">=1.0.3"
+pyhocon = ">=0.3.61"
+PyMCubes = ">=0.1.4"
+scipy = ">=1.10.1"
+setuptools = ">=72.1.0"
+SimpleITK = ">=2.4.0"
+scikit-image = ">=0.21.0"
+tensorboardX = ">=2.6.2.2"
+tqdm = ">=4.66.5"
+pydicom = "*"
+pyvista = "*"
+pyyaml = ">=6.0"
+Cython = ">=0.29.36"
+R2Gaussian-pixi-env = { path = ".", editable = true }
+
+[tool.pixi.feature.r2-gaussian.pypi-dependencies]
+xray_gaussian_rasterization_voxelization.git = "https://github.com/Ruyi-Zha/r2_gaussian.git"
+xray_gaussian_rasterization_voxelization.subdirectory = "r2_gaussian/submodules/xray-gaussian-rasterization-voxelization"
+simple_knn.git = "https://github.com/yzslab/simple-knn.git"
+simple_knn.rev = "86710c2d4b46680c02301765dd79e465819c8f19"
+tigre.git = "https://github.com/CERN/TIGRE.git"
+tigre.tag = "v3.1.3"
+
+[tool.pixi.environments]
+default = [
+    "default",
+    "r2-gaussian",
+]
