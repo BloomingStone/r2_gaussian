@@ -139,7 +139,7 @@ def main(args):
     ax.grid(True, which="both", alpha=0.3)
 
     fig.suptitle(
-        "Frequency-domain comparison (200° short-scan, 250 views, noise-free) — foot",
+        f"Frequency-domain comparison ({args.label}, noise-free) — foot",
         fontsize=13,
     )
     fig.tight_layout(rect=[0, 0, 1, 0.96])
@@ -154,6 +154,7 @@ if __name__ == "__main__":
     parser.add_argument("--data", type=str, required=True)
     parser.add_argument("--fdk", type=str, required=True)
     parser.add_argument("--r2g", type=str, required=True)
+    parser.add_argument("--label", type=str, default="200° short-scan, 250 views")
     parser.add_argument("--output", type=str, default="output/fov_eval/frequency.png")
     # fmt: on
     args = parser.parse_args()
