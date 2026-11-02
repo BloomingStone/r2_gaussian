@@ -26,9 +26,37 @@ from r2_gaussian.utils.general_utils import safe_state
 from r2_gaussian.utils.cfg_utils import load_config
 from r2_gaussian.utils.log_utils import prepare_output_and_logger
 from r2_gaussian.dataset import Scene
-from r2_gaussian.utils.loss_utils import l1_loss, ssim, tv_3d_loss
+from r2_gaussian.utils.loss_utils import (
+    l1_loss,
+    ssim,
+    tv_3d_loss,
+    freq_weighted_l2_loss,
+    hf_freq_loss,
+    hf_grad_loss,
+)
+from r2_gaussian.utils.freq_utils import (
+    compute_bp_scores,
+    joint_densify_score,
+    backproject_heatmap,
+    sample_volume_at,
+)
+from r2_gaussian.utils.ct_utils import get_geometry_tigre
 from r2_gaussian.utils.image_utils import metric_vol, metric_proj
 from r2_gaussian.utils.plot_utils import show_two_slice
+
+
+def noise_weights(gt_image, I0, sigma_e, max_proj):
+    """Inverse signal-dependent noise-variance weights (line-integral domain).
+
+    Var(p) ~= max_proj^2 * (1/I + sigma_e^2/I^2), I = I0 * exp(-p/max_proj),
+    derived from Poisson(I) + N(0, sigma_e) in the intensity domain via the
+    delta method. Weights are normalized to preserve the L1 gradient scale.
+    """
+    eps = 1e-8
+    I = I0 * torch.exp(-gt_image / max_proj)
+    var = (max_proj ** 2) * (1.0 / (I + eps) + sigma_e ** 2 / (I + eps) ** 2)
+    w = 1.0 / (var + eps)
+    return w / (w.mean() + eps)
 
 
 def training(
@@ -85,12 +113,27 @@ def training(
         tv_vol_nVoxel = torch.tensor([tv_vol_size, tv_vol_size, tv_vol_size])
         tv_vol_sVoxel = torch.tensor(scanner_cfg["dVoxel"]) * tv_vol_nVoxel
 
+    # Noise-aware weighted L1 (uses signal-dependent noise variance)
+    use_noise_weight = opt.noise_weight and scanner_cfg.get("noise", False)
+    if use_noise_weight:
+        noise_I0 = float(scanner_cfg.get("possion_noise", 1e5))
+        noise_sigma_e = float(scanner_cfg["gaussian_noise"][1])
+        noise_max_proj = max(float(c.original_image.max())
+                             for c in scene.getTrainCameras())
+        print(f"Use noise-aware weighted L1 "
+              f"(I0={noise_I0:.0e}, sigma_e={noise_sigma_e}, "
+              f"max_proj={noise_max_proj:.3f})")
+
     # Train
     iter_start = torch.cuda.Event(enable_timing=True)
     iter_end = torch.cuda.Event(enable_timing=True)
     ckpt_save_path = osp.join(scene.model_path, "ckpt")
     os.makedirs(ckpt_save_path, exist_ok=True)
     viewpoint_stack = None
+    bp_view_queue = []  # (angle, pred, gt) for back-projection guidance
+    bp_geo = get_geometry_tigre(scanner_cfg) if opt.bp_use_atb else None
+    if opt.bp_use_atb:
+        print("Use TIGRE Atb true back-projection for densification guidance")
     progress_bar = tqdm(range(0, opt.iterations), desc="Train", leave=False)
     progress_bar.update(first_iter)
     first_iter += 1
@@ -100,30 +143,57 @@ def training(
         # Update learning rate
         gaussians.update_learning_rate(iteration)
 
-        # Get one camera for training
-        if not viewpoint_stack:
-            viewpoint_stack = scene.getTrainCameras().copy()
-        viewpoint_cam = viewpoint_stack.pop(randint(0, len(viewpoint_stack) - 1))
+        # Sample batch_size cameras (multi-view gradient averaging)
+        batch_size = max(1, int(opt.batch_size))
+        batch_cams = []
+        for _ in range(batch_size):
+            if not viewpoint_stack:
+                viewpoint_stack = scene.getTrainCameras().copy()
+            batch_cams.append(
+                viewpoint_stack.pop(randint(0, len(viewpoint_stack) - 1))
+            )
 
-        # Render X-ray projection
-        render_pkg = render(viewpoint_cam, gaussians, pipe)
-        image, viewspace_point_tensor, visibility_filter, radii = (
-            render_pkg["render"],
-            render_pkg["viewspace_points"],
-            render_pkg["visibility_filter"],
-            render_pkg["radii"],
-        )
-
-        # Compute loss
-        gt_image = viewpoint_cam.original_image.cuda()
+        # Render and accumulate losses over the batch
         loss = {"total": 0.0}
-        render_loss = l1_loss(image, gt_image)
+        render_loss = 0.0
+        viewspace_point_tensor = None
+        visibility_filter = None
+        radii = None
+        for i, viewpoint_cam in enumerate(batch_cams):
+            render_pkg = render(viewpoint_cam, gaussians, pipe)
+            image = render_pkg["render"]
+            gt_image = viewpoint_cam.original_image.cuda()
+            if use_noise_weight:
+                w = noise_weights(gt_image, noise_I0, noise_sigma_e,
+                                  noise_max_proj)
+                rl = torch.mean(w * torch.abs(image - gt_image))
+            else:
+                rl = l1_loss(image, gt_image)
+            render_loss = render_loss + rl / batch_size
+            if opt.lambda_freq > 0:
+                loss_freq = freq_weighted_l2_loss(
+                    image, gt_image, opt.freq_ramp_power, opt.freq_highpass
+                )
+                loss["freq"] = loss.get("freq", 0.0) + \
+                    opt.lambda_freq * loss_freq / batch_size
+            if opt.lambda_dssim > 0:
+                loss_dssim = 1.0 - ssim(image, gt_image)
+                loss["dssim"] = loss.get("dssim", 0.0) + \
+                    opt.lambda_dssim * loss_dssim / batch_size
+            if i == 0:
+                # densification stats from the first view of the batch
+                viewspace_point_tensor = render_pkg["viewspace_points"]
+                visibility_filter = render_pkg["visibility_filter"]
+                radii = render_pkg["radii"]
+                first_cam = viewpoint_cam
+                first_image = image
+                first_gt_image = gt_image
         loss["render"] = render_loss
-        loss["total"] += loss["render"]
-        if opt.lambda_dssim > 0:
-            loss_dssim = 1.0 - ssim(image, gt_image)
-            loss["dssim"] = loss_dssim
-            loss["total"] = loss["total"] + opt.lambda_dssim * loss_dssim
+        loss["total"] += render_loss
+        if "freq" in loss:
+            loss["total"] += loss["freq"]
+        if "dssim" in loss:
+            loss["total"] += loss["dssim"]
         # 3D TV loss
         if use_tv:
             # Randomly get the tiny volume center
@@ -140,6 +210,33 @@ def training(
             loss_tv = tv_3d_loss(vol_pred, reduction="mean")
             loss["tv"] = loss_tv
             loss["total"] = loss["total"] + opt.lambda_tv * loss_tv
+        # 3D volume-domain high-frequency loss (explicit high-freq supervision)
+        if (
+            opt.lambda_hf > 0
+            and iteration > opt.densify_from_iter
+            and iteration % opt.hf_interval == 0
+        ):
+            n_hf = opt.hf_block_size
+            n_full = int(scene.vol_gt.shape[0])
+            dv = torch.tensor(scanner_cfg["dVoxel"], device="cuda")
+            off = torch.tensor(scanner_cfg["offOrigin"], device="cuda")
+            i0 = torch.randint(0, n_full - n_hf, (3,), device="cuda")
+            center = (off + dv * i0).tolist()
+            sVoxel_hf = (dv * n_hf).tolist()
+            vol_pred = query(
+                gaussians, center, [n_hf] * 3, sVoxel_hf, pipe
+            )["vol"]
+            vol_gt_block = scene.vol_gt[
+                i0[0] : i0[0] + n_hf,
+                i0[1] : i0[1] + n_hf,
+                i0[2] : i0[2] + n_hf,
+            ]
+            if opt.hf_loss_type == "freq":
+                loss_hf = hf_freq_loss(vol_pred, vol_gt_block, opt.hf_highpass)
+            else:
+                loss_hf = hf_grad_loss(vol_pred, vol_gt_block)
+            loss["hf"] = loss_hf
+            loss["total"] = loss["total"] + opt.lambda_hf * loss_hf
 
         loss["total"].backward()
 
@@ -165,7 +262,60 @@ def training(
                         opt.max_num_gaussians,
                         densify_scale_threshold,
                         bbox,
+                        scale_anchor=opt.scale_anchor,
                     )
+            if opt.bp_guided_densify and iteration < opt.densify_until_iter:
+                # 路线二：高频残差反投影引导增密
+                bp_view_queue.append(
+                    (
+                        first_cam.angle,
+                        first_cam.full_proj_transform,
+                        first_image.detach(),
+                        first_gt_image.detach(),
+                    )
+                )
+                if len(bp_view_queue) > opt.bp_num_views:
+                    bp_view_queue.pop(0)
+                if (
+                    iteration > opt.densify_from_iter
+                    and iteration % opt.bp_interval == 0
+                ):
+                    xyz = gaussians.get_xyz
+                    mean_scale = gaussians.get_scaling.mean(dim=1)
+                    if opt.bp_use_atb:
+                        # 真·滤波反投影（TIGRE Atb）
+                        heatmap = backproject_heatmap(
+                            bp_view_queue, bp_geo, opt.bp_highpass
+                        )
+                        scores = sample_volume_at(heatmap, xyz)
+                        valid = scores > 0
+                    else:
+                        # 重投影采样近似
+                        scores, valid = compute_bp_scores(
+                            xyz, bp_view_queue, opt.bp_highpass
+                        )
+                    S = joint_densify_score(scores, mean_scale, valid)
+                    if opt.aniso_split:
+                        # 思路一 (SAD-GS): 各向异性 split，只细化违反频率的轴
+                        gaussians.densify_anisotropic(
+                            S,
+                            opt.bp_topk_ratio,
+                            opt.freq_scale_beta,
+                            max_num_gaussians=opt.max_num_gaussians,
+                        )
+                    else:
+                        # 思路二 (FDC): 频率→尺度显式修正（可选，叠加在增密之上）
+                        if opt.freq_scale_beta > 0:
+                            gaussians.refine_scale_frequency(
+                                S, opt.bp_topk_ratio, opt.freq_scale_beta
+                            )
+                        gaussians.densify_guided(
+                            S,
+                            opt.bp_topk_ratio,
+                            opt.bp_scale_shrink,
+                            clone_thresh=opt.bp_clone_thresh,
+                            max_num_gaussians=opt.max_num_gaussians,
+                        )
             if gaussians.get_density.shape[0] == 0:
                 raise ValueError(
                     "No Gaussian left. Change adaptive control hyperparameters!"

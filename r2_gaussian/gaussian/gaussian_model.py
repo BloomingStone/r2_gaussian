@@ -427,7 +427,7 @@ class GaussianModel:
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.cat([self.max_radii2D, new_max_radii2D], dim=-1)
 
-    def densify_and_split(self, grads, grad_threshold, densify_scale_threshold, N=2):
+    def densify_and_split(self, grads, grad_threshold, densify_scale_threshold, N=2, scale_anchor=0.0):
         n_init_points = self.get_xyz.shape[0]
         # Extract points that satisfy the gradient condition
         padded_grad = torch.zeros((n_init_points), device="cuda")
@@ -437,6 +437,12 @@ class GaussianModel:
             selected_pts_mask,
             torch.max(self.get_scaling, dim=1).values > densify_scale_threshold,
         )
+        if scale_anchor > 0:
+            # 尺度锚定：大高斯(σ > scale_anchor)不 split，保持大尺度专门承载低频
+            selected_pts_mask = torch.logical_and(
+                selected_pts_mask,
+                torch.max(self.get_scaling, dim=1).values < scale_anchor,
+            )
 
         stds = self.get_scaling[selected_pts_mask].repeat(N, 1)
         means = torch.zeros((stds.size(0), 3), device="cuda")
@@ -467,6 +473,247 @@ class GaussianModel:
             (
                 selected_pts_mask,
                 torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool),
+            )
+        )
+        self.prune_points(prune_filter)
+
+    def densify_guided_split(
+        self, scores, topk_ratio, scale_shrink=1.0, N=2, max_num_gaussians=None
+    ):
+        """Split top-scoring primitives (路线二/四: back-projection guided densify).
+
+        Args:
+            scores: (N,) joint score S_i = R~_i * (1-D~_i) from freq_utils.
+            topk_ratio: fraction of primitives to split.
+            scale_shrink: extra factor multiplying the post-split scale (路线 D).
+            N: number of children per split.
+            max_num_gaussians: hard cap on the total number of primitives.
+        """
+        n = self.get_xyz.shape[0]
+        k = max(1, int(n * topk_ratio))
+        if max_num_gaussians is not None:
+            # splitting k primitives adds a net of k*(N-1) primitives
+            budget = max(0, int(max_num_gaussians) - n)
+            k = min(k, max(0, budget // (N - 1)))
+        k = min(k, int(scores.numel()))
+        if k <= 0:
+            return
+        _, topk_idx = torch.topk(scores, k)
+        mask = torch.zeros(n, dtype=torch.bool, device=self.get_xyz.device)
+        mask[topk_idx] = True
+        # do not split already-fine primitives
+        mask = mask & (torch.max(self.get_scaling, dim=1).values > 1e-4)
+        if mask.sum() == 0:
+            return
+
+        stds = self.get_scaling[mask].repeat(N, 1)
+        means = torch.zeros((stds.size(0), 3), device="cuda")
+        samples = torch.normal(mean=means, std=stds)
+        rots = build_rotation(self._rotation[mask]).repeat(N, 1, 1)
+        new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyz[
+            mask
+        ].repeat(N, 1)
+        new_scale = self.get_scaling[mask].repeat(N, 1) / (0.8 * N) * scale_shrink
+        if self.scale_bound is not None:
+            new_scale = torch.clamp(
+                new_scale,
+                min=self.scale_bound[0] + EPS,
+                max=self.scale_bound[1] - EPS,
+            )
+        new_scaling = self.scaling_inverse_activation(new_scale)
+        new_rotation = self._rotation[mask].repeat(N, 1)
+        new_density = self.density_inverse_activation(
+            self.get_density[mask].repeat(N, 1) * (1 / N)
+        )
+        new_max_radii2D = self.max_radii2D[mask].repeat(N)
+
+        self.densification_postfix(
+            new_xyz, new_density, new_scaling, new_rotation, new_max_radii2D
+        )
+        prune_filter = torch.cat(
+            (
+                mask,
+                torch.zeros(N * mask.sum(), device="cuda", dtype=torch.bool),
+            )
+        )
+        self.prune_points(prune_filter)
+
+    def densify_guided(
+        self,
+        scores,
+        topk_ratio,
+        scale_shrink=1.0,
+        clone_thresh=None,
+        N=2,
+        max_num_gaussians=None,
+    ):
+        """Back-projection guided densification with split/clone routing.
+
+        Splits top-scoring LARGE primitives (reduce scale for finer detail) and
+        clones top-scoring FINE primitives (protect already-fine detail while
+        increasing local density). `clone_thresh` (world units) is the routing
+        boundary on max scale.
+        """
+        n = self.get_xyz.shape[0]
+        k = max(1, int(n * topk_ratio))
+        if max_num_gaussians is not None:
+            budget = max(0, int(max_num_gaussians) - n)
+            k = min(k, max(0, budget // (N - 1)))
+        k = min(k, int(scores.numel()))
+        if k <= 0:
+            return
+        _, topk_idx = torch.topk(scores, k)
+        mask = torch.zeros(n, dtype=torch.bool, device=self.get_xyz.device)
+        mask[topk_idx] = True
+        if mask.sum() == 0:
+            return
+
+        max_scale = torch.max(self.get_scaling, dim=1).values
+        if clone_thresh is None or clone_thresh <= 0:
+            split_mask = mask & (max_scale > 1e-4)
+            clone_mask = mask & (max_scale <= 1e-4)
+        else:
+            split_mask = mask & (max_scale > clone_thresh)
+            clone_mask = mask & (max_scale <= clone_thresh)
+
+        # --- clone fine primitives first (append-only, keeps indices valid) ---
+        if clone_mask.sum() > 0:
+            new_xyz = self._xyz[clone_mask]
+            new_densities = self.density_inverse_activation(
+                self.get_density[clone_mask] * 0.5
+            )
+            new_scaling = self._scaling[clone_mask]
+            new_rotation = self._rotation[clone_mask]
+            new_max_radii2D = self.max_radii2D[clone_mask]
+            self._density[clone_mask] = new_densities
+            self.densification_postfix(
+                new_xyz, new_densities, new_scaling, new_rotation, new_max_radii2D
+            )
+
+        # --- split large primitives (prune changes indices, so do it last) ---
+        if split_mask.sum() > 0:
+            stds = self.get_scaling[split_mask].repeat(N, 1)
+            means = torch.zeros((stds.size(0), 3), device="cuda")
+            samples = torch.normal(mean=means, std=stds)
+            rots = build_rotation(self._rotation[split_mask]).repeat(N, 1, 1)
+            new_xyz = torch.bmm(
+                rots, samples.unsqueeze(-1)
+            ).squeeze(-1) + self.get_xyz[split_mask].repeat(N, 1)
+            new_scale = self.get_scaling[split_mask].repeat(N, 1) / (0.8 * N) * scale_shrink
+            if self.scale_bound is not None:
+                new_scale = torch.clamp(
+                    new_scale,
+                    min=self.scale_bound[0] + EPS,
+                    max=self.scale_bound[1] - EPS,
+                )
+            new_scaling = self.scaling_inverse_activation(new_scale)
+            new_rotation = self._rotation[split_mask].repeat(N, 1)
+            new_density = self.density_inverse_activation(
+                self.get_density[split_mask].repeat(N, 1) * (1 / N)
+            )
+            new_max_radii2D = self.max_radii2D[split_mask].repeat(N)
+            self.densification_postfix(
+                new_xyz, new_density, new_scaling, new_rotation, new_max_radii2D
+            )
+            prune_filter = torch.cat(
+                (
+                    split_mask,
+                    torch.zeros(N * split_mask.sum(), device="cuda", dtype=torch.bool),
+                )
+            )
+            self.prune_points(prune_filter)
+
+    def refine_scale_frequency(self, scores, topk_ratio, beta):
+        """思路二 (FDC): 频率→尺度的显式修正.
+
+        For top-scoring high-frequency under-reconstructed primitives, shrink the
+        per-axis scale toward a frequency-derived target:
+            sigma_target = sigma * (1 - beta * s_norm),  s_norm in [0,1].
+        Only shrink (an over-coarse axis is tightened), never grow.
+        """
+        if beta <= 0:
+            return
+        n = self.get_xyz.shape[0]
+        k = max(1, int(n * topk_ratio))
+        k = min(k, int(scores.numel()))
+        if k <= 0:
+            return
+        _, topk_idx = torch.topk(scores, k)
+        mask = torch.zeros(n, dtype=torch.bool, device=self.get_xyz.device)
+        mask[topk_idx] = True
+        s_norm = scores / (scores.max() + 1e-8)
+        cur = self.get_scaling[mask]  # (k, 3)
+        target = cur * (1.0 - beta * s_norm[mask].unsqueeze(1))
+        new = torch.minimum(cur, target)  # only shrink
+        if self.scale_bound is not None:
+            new = torch.clamp(
+                new, min=self.scale_bound[0] + EPS, max=self.scale_bound[1] - EPS
+            )
+        self._scaling.data[mask] = self.scaling_inverse_activation(new)
+
+    def densify_anisotropic(
+        self, scores, topk_ratio, beta, N=2, max_num_gaussians=None
+    ):
+        """思路一 (SAD-GS): 各向异性 split.
+
+        For top-scoring primitives, compare each axis scale against the
+        frequency-derived target; only axes that VIOLATE the local frequency
+        requirement (sigma_axis > target_axis) are split (halved), while the
+        remaining axes keep their scale. Position samples use the refined scale.
+        """
+        n = self.get_xyz.shape[0]
+        k = max(1, int(n * topk_ratio))
+        if max_num_gaussians is not None:
+            budget = max(0, int(max_num_gaussians) - n)
+            k = min(k, max(0, budget // (N - 1)))
+        k = min(k, int(scores.numel()))
+        if k <= 0:
+            return
+        _, topk_idx = torch.topk(scores, k)
+        mask = torch.zeros(n, dtype=torch.bool, device=self.get_xyz.device)
+        mask[topk_idx] = True
+
+        s_norm = scores / (scores.max() + 1e-8)
+        cur = self.get_scaling[mask]  # (k, 3)
+        target = cur * (1.0 - beta * s_norm[mask].unsqueeze(1))
+        violate = cur > target  # (k, 3)
+        any_violate = violate.any(dim=1)
+        if any_violate.sum() == 0:
+            return
+        # restrict to primitives with at least one violating axis
+        sel = mask.clone()
+        sel[mask] = any_violate
+
+        cur_sel = cur[any_violate]  # (m, 3)
+        violate_sel = violate[any_violate]
+        new_scale = torch.where(violate_sel, cur_sel / N, cur_sel)
+        if self.scale_bound is not None:
+            new_scale = torch.clamp(
+                new_scale,
+                min=self.scale_bound[0] + EPS,
+                max=self.scale_bound[1] - EPS,
+            )
+
+        stds = new_scale.repeat(N, 1)
+        means = torch.zeros((stds.size(0), 3), device="cuda")
+        samples = torch.normal(mean=means, std=stds)
+        rots = build_rotation(self._rotation[sel]).repeat(N, 1, 1)
+        new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyz[
+            sel
+        ].repeat(N, 1)
+        new_scaling = self.scaling_inverse_activation(new_scale.repeat(N, 1))
+        new_rotation = self._rotation[sel].repeat(N, 1)
+        new_density = self.density_inverse_activation(
+            self.get_density[sel].repeat(N, 1) * (1 / N)
+        )
+        new_max_radii2D = self.max_radii2D[sel].repeat(N)
+        self.densification_postfix(
+            new_xyz, new_density, new_scaling, new_rotation, new_max_radii2D
+        )
+        prune_filter = torch.cat(
+            (
+                sel,
+                torch.zeros(N * sel.sum(), device="cuda", dtype=torch.bool),
             )
         )
         self.prune_points(prune_filter)
@@ -509,6 +756,7 @@ class GaussianModel:
         max_num_gaussians,
         densify_scale_threshold,
         bbox=None,
+        scale_anchor=0.0,
     ):
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
@@ -519,7 +767,10 @@ class GaussianModel:
                 max_num_gaussians and grads.shape[0] < max_num_gaussians
             ):
                 self.densify_and_clone(grads, max_grad, densify_scale_threshold)
-                self.densify_and_split(grads, max_grad, densify_scale_threshold)
+                self.densify_and_split(
+                    grads, max_grad, densify_scale_threshold,
+                    scale_anchor=scale_anchor,
+                )
 
         # Prune gaussians with too small density
         prune_mask = (self.get_density < min_density).squeeze()

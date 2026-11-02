@@ -1,0 +1,33 @@
+mode: cone
+filter: null
+DSD: 7.0
+DSO: 5.0
+nDetector:
+- 512
+- 512
+sDetector:
+- 4.0
+- 4.0
+nVoxel:
+- 256
+- 256
+- 96
+sVoxel:
+- 2.0
+- 2.0
+- 0.75
+offOrigin:
+- 0
+- 0
+- 0
+offDetector:
+- 0
+- 0
+accuracy: 0.5
+totalAngle: 360.0
+startAngle: 0.0
+noise: false
+possion_noise: 100000
+gaussian_noise:
+- 0
+- 10

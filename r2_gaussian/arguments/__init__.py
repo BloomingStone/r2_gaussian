@@ -69,6 +69,31 @@ class OptimizationParams(ParamGroup):
         self.max_screen_size = None
         self.max_scale = None  # percent of volume size
         self.max_num_gaussians = 500_000
+        # --- 多视角 batch 与噪声感知加权 ---
+        self.batch_size = 1           # views per iteration (gradient averaging)
+        self.noise_weight = False     # weight L1 by inverse signal-dependent noise variance
+        self.scale_anchor = 0.0       # scale anchor (world units): gaussians with σ > this are NOT split (0 = disabled)
+        # --- 路线一：频率感知投影损失 ---
+        self.lambda_freq = 0.0        # weight of frequency-weighted projection loss
+        self.freq_ramp_power = 1.0    # radial frequency weight exponent (1 = ramp)
+        self.freq_highpass = 0.0      # cycles/pixel below which residual is zeroed (0 = full-band)
+        # --- 路线二：高频残差反投影引导增密 ---
+        self.bp_guided_densify = False
+        self.bp_use_atb = False       # True: TIGRE Atb 真反投影; False: 重投影采样近似
+        self.bp_num_views = 8         # number of recent views used for back-projection
+        self.bp_highpass = 0.2        # cycles/pixel high-pass cutoff for residual
+        self.bp_interval = 500        # densify guidance interval
+        self.bp_topk_ratio = 0.15     # fraction of top-score primitives to split
+        self.bp_scale_shrink = 0.5    # extra scale shrink for guided splits (路线 D)
+        self.bp_clone_thresh = 0.0    # split/clone routing boundary (world units); <=0 = no clone
+        self.freq_scale_beta = 0.0    # 思路二: frequency->scale shrink strength (>0 enables)
+        self.aniso_split = False      # 思路一: per-axis anisotropic split (SAD-GS style)
+        # --- 3D 体积域高频损失 ---
+        self.lambda_hf = 0.0          # weight of high-frequency loss in the 3D volume domain
+        self.hf_loss_type = "freq"    # "freq" (FFT high-pass) or "grad" (spatial gradient)
+        self.hf_highpass = 0.2        # cycles/voxel high-pass cutoff (freq type)
+        self.hf_interval = 500        # apply high-freq loss every N iterations
+        self.hf_block_size = 64       # sampled block size (voxels per axis)
         super().__init__(parser, "Optimization Parameters")
 
 
